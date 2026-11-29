@@ -262,15 +262,21 @@ def best_spike(p, cand_ks):
 # with exponent 0.5 / 1 / 2 on an index-binned copy (<= 400 bins, so the
 # cost is bounded at any n) and take the onset of the best-fitting one.
 
-def _power_hinge(bt, bl, pe):
-    nb = len(bt)
-    sy = sum(bl)
-    syy = sum(x * x for x in bl)
+def _power_hinge(bt, bl, pe, mask=None):
+    nb_all = len(bt)
+    idx = [j for j in range(nb_all) if mask is None or j not in mask]
+    nb = len(idx)
+    if nb < 8:
+        return float("inf"), -1
+    sy = sum(bl[j] for j in idx)
+    syy = sum(bl[j] * bl[j] for j in idx)
     best = (float("inf"), -1)
-    for k in range(3, nb - 1):
+    for k in idx[3:-1]:
         tau = bt[k]
         su = suu = suy = 0.0
-        for j in range(k, nb):
+        for j in idx:
+            if j < k:
+                continue
             u = (bt[j] - tau) ** pe
             su += u
             suu += u * u
@@ -287,6 +293,20 @@ def _power_hinge(bt, bl, pe):
         if sse < best[0]:
             best = (max(sse, 0.0), k)
     return best
+
+
+def _fit_powers(bt, bl, mask=None):
+    """All three power fits; returns (options, best) with options a
+    list of (sse, bin_index)."""
+    options = []
+    best = (float("inf"), -1)
+    for pe in (0.5, 1.0, 2.0):
+        sse, kb = _power_hinge(bt, bl, pe, mask)
+        if kb >= 0:
+            options.append((sse, kb, pe))
+            if sse < best[0]:
+                best = (sse, kb)
+    return options, best
 
 
 def rise_onset_index(ts, ls, k_hinge):
@@ -306,16 +326,10 @@ def rise_onset_index(ts, ls, k_hinge):
             bt.append(0.5 * (ts[lo] + ts[hi - 1]))
             bl.append(median(ls[lo:hi]))
             starts.append(lo)
-    best = (float("inf"), -1)
-    options = []
-    for pe in (0.5, 1.0, 2.0):
-        sse, kb = _power_hinge(bt, bl, pe)
-        if kb >= 0:
-            options.append((sse, starts[kb]))
-            if sse < best[0]:
-                best = (sse, kb)
+    options3, best = _fit_powers(bt, bl)
     if best[1] < 0:
         return k_hinge
+    options = [(s, starts[kb]) for s, kb, _pe in options3]
     o1 = starts[best[1]]
     # A fit that starts the rise in the first days is fitting a
     # whole-series drift, not a departure: a confirmable rise needs
@@ -496,7 +510,7 @@ def classify(t, v):
             post_level = median(ls[k:])
             delta = post_level - pre_level
             kk = k
-            while kk > 1 and ls[kk - 1] > pre_level + 0.25 * delta:
+            while kk > 1 and ls[kk - 1] > pre_level + 0.5 * delta:
                 kk -= 1
             return kk
         if label == "sustained_rise":
@@ -545,7 +559,17 @@ def classify(t, v):
         pre_lvl = median(ls[:k]) if k >= 1 else ls[0]
         peak_lvl = median(seg)
         elev = peak_lvl - pre_lvl
-        oi = keep[k]
+        peak = max(seg)
+        # The fitted segment start can sit a reading or two before the
+        # actual jump (e.g. on the last baseline reading before a
+        # gap). Locate the jump: the first reading near k that reaches
+        # most of the way to the segment peak.
+        jk = k
+        for j in range(max(0, k - 3), min(m, k + 4)):
+            if ls[j] - pre_lvl >= 0.6 * (peak - pre_lvl):
+                jk = j
+                break
+        oi = keep[jk]
         if oi >= 1:
             gaps = [at[j + 1] - at[j] for j in range(na - 1)]
             med_gap = median(gaps) if gaps else 0.0
@@ -554,23 +578,37 @@ def classify(t, v):
         else:
             after_gap = True
         # A transient starts AT its peak (it only decays from the
-        # restart); a genuine spike rises first, so its first reading
-        # sits near the pre level. Decay is judged on a window that
-        # extends past the fitted segment, which often covers only
-        # the top of the decay.
-        starts_at_peak = (ls[k] - pre_lvl) >= 0.75 * (max(seg) - pre_lvl) \
+        # restart); a genuine spike rises first, so its first elevated
+        # reading sits near the pre level. Decay is judged on a window
+        # from the jump, extending past the fitted segment, which
+        # often covers only the top of the decay.
+        starts_at_peak = (ls[jk] - pre_lvl) >= 0.75 * (peak - pre_lvl) \
             if elev > 0 else False
-        # The segment itself must slope down: a flat-topped elevation
-        # after a chance gap is a spike, not a decaying transient.
-        half = max(1, len(seg) // 2)
-        seg_decays = median(seg[:half]) - median(seg[-half:]) \
-            >= 0.20 * elev
-        w_end = min(m, mend + (mend - k))
-        win = ls[k:w_end]
+        wlen = max(mend - jk, 8)
+        win = ls[jk:min(m, jk + 2 * wlen)]
+        half = max(1, len(win) // 2)
         third = max(1, len(win) // 3)
-        decays = seg_decays and median(win[-third:]) <= pre_lvl \
-            + 0.55 * elev
+        # Within the fitted segment (from the jump) a transient slopes
+        # down continuously; a flat-topped spike stays level — that
+        # distinction protects genuine spikes after chance gaps.
+        seg2 = ls[jk:mend]
+        if len(seg2) >= 4:
+            h2 = max(1, len(seg2) // 2)
+            seg_decays = median(seg2[:h2]) - median(seg2[-h2:]) \
+                >= 0.15 * elev
+        else:
+            seg_decays = True
+        decays = seg_decays and median(win[:half]) \
+            - median(win[-half:]) >= 0.20 * elev \
+            and median(win[-third:]) <= pre_lvl + 0.55 * elev
         if after_gap and starts_at_peak and decays and elev > 0:
+            return "no_change", None
+        # A very wide, small elevation is an operating regime era,
+        # not a spike: genuine spikes are days wide, and an era of
+        # 30+ days at a modest offset is a recurring operating level
+        # (flat-series fuzz fails were exactly this shape).
+        seg_days = ts[mend - 1] - ts[k] if mend - k >= 2 else 0.0
+        if seg_days > 30.0 and elev < 0.13:
             return "no_change", None
 
     onset_idx_active = keep[k]
