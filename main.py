@@ -256,6 +256,112 @@ def best_spike(p, cand_ks):
     return best
 
 
+# --- rise onset: power-hinge selection ---------------------------------------
+# A rise may start linearly, accelerate, or decelerate; a single linear
+# hinge misplaces the onset of the curved shapes by weeks. Fit hinges
+# with exponent 0.5 / 1 / 2 on an index-binned copy (<= 400 bins, so the
+# cost is bounded at any n) and take the onset of the best-fitting one.
+
+def _power_hinge(bt, bl, pe):
+    nb = len(bt)
+    sy = sum(bl)
+    syy = sum(x * x for x in bl)
+    best = (float("inf"), -1)
+    for k in range(3, nb - 1):
+        tau = bt[k]
+        su = suu = suy = 0.0
+        for j in range(k, nb):
+            u = (bt[j] - tau) ** pe
+            su += u
+            suu += u * u
+            suy += u * bl[j]
+        det = nb * suu - su * su
+        if det <= 0:
+            continue
+        a = (sy * suu - su * suy) / det
+        b = (nb * suy - su * sy) / det
+        if b <= 0:
+            continue
+        sse = syy - 2 * a * sy - 2 * b * suy \
+            + nb * a * a + 2 * a * b * su + b * b * suu
+        if sse < best[0]:
+            best = (max(sse, 0.0), k)
+    return best
+
+
+def rise_onset_index(ts, ls, k_hinge):
+    rise_onset_index.options = []
+    m = len(ts)
+    if m < 12:
+        return k_hinge
+    nbins = min(400, m)
+    if m <= nbins:
+        bt, bl, starts = ts, ls, list(range(m))
+    else:
+        bt, bl, starts = [], [], []
+        step = m / nbins
+        for b in range(nbins):
+            lo = int(b * step)
+            hi = max(int((b + 1) * step), lo + 1)
+            bt.append(0.5 * (ts[lo] + ts[hi - 1]))
+            bl.append(median(ls[lo:hi]))
+            starts.append(lo)
+    best = (float("inf"), -1)
+    options = []
+    for pe in (0.5, 1.0, 2.0):
+        sse, kb = _power_hinge(bt, bl, pe)
+        if kb >= 0:
+            options.append((sse, starts[kb]))
+            if sse < best[0]:
+                best = (sse, kb)
+    if best[1] < 0:
+        return k_hinge
+    o1 = starts[best[1]]
+    # A fit that starts the rise in the first days is fitting a
+    # whole-series drift, not a departure: a confirmable rise needs
+    # ~10 days of pre-onset readings anyway. Among the power fits,
+    # prefer the best one whose onset leaves at least 8 days before it.
+    qualified = [(s, o) for s, o in options if ts[o] - ts[0] >= 8.0]
+    if qualified:
+        o1 = min(qualified)[1]
+    # Every near-best power onset is a plausible change point; the
+    # confirmation counts may pass at one of them even when the
+    # best-fitting onset is late (two-stage rises).
+    near = [o for s, o in options if s <= 1.3 * best[0]]
+    rise_onset_index.options = near
+
+    # Regime-bump guard: if the era right after the fitted onset is a
+    # flat plateau that starts with a step up from the pre level (an
+    # operating regime, not the rise itself), the true onset is where
+    # the smoothed path finally departs for good.
+    path = rolling_median(ls)
+    pre_level = median(ls[:o1]) if o1 >= 1 else ls[0]
+    delta = median(path[-max(3, m // 10):]) - pre_level
+    if delta <= 0:
+        return o1
+    diffs = [abs(ls[i + 1] - ls[i]) for i in range(m - 1)]
+    sig = 1.4826 * median(diffs) / math.sqrt(2.0) if diffs else 0.0
+    thr = pre_level + max(0.12 * delta, 0.6 * sig)
+    j = m - 1
+    while j > 0 and path[j] >= thr:
+        j -= 1
+    o2 = j + 1 if 1 <= j + 1 < m else o1
+    if o2 <= o1 + 2:
+        return o1
+    era = ls[o1:o2]
+    if len(era) < 4:
+        return o1
+    third = max(1, len(era) // 3)
+    jump = median(era[:third]) - pre_level
+    era_slope = (median(era[-third:]) - median(era[:third])) \
+        / max(1e-9, ts[o2] - ts[o1])
+    end_level = median(ls[-max(3, m // 10):])
+    overall = (end_level - pre_level) / max(1e-9, ts[-1] - ts[o1])
+    if jump >= 0.05 and overall > 0 and era_slope < 0.3 * overall:
+        return o2
+    return o1
+
+
 def rolling_median(ls, w=7):
     h = w // 2
     n = len(ls)
@@ -346,7 +452,7 @@ def classify(t, v):
         if sse0 <= 0:
             return False
         gain = sse0 - sse_model
-        return gain > max(6.0 * var0 * extra_params, 0.1225 * sse0)
+        return gain > max(6.0 * var0 * extra_params, 0.06 * sse0)
 
     # Build candidates: (label, penalised sse, k in cleaned series, m_end)
     # Penalised fit: raw SSE with a small complexity nudge scaled by
@@ -373,7 +479,7 @@ def classify(t, v):
         peak = median(ls[k_spike:m_spike])
         rec = median(ls[m_spike:])
         elev = peak - pre
-        if elev >= EFFECT_MIN and (rec - pre) <= 0.45 * elev:
+        if elev >= EFFECT_MIN and (rec - pre) <= 0.55 * elev:
             candidates.append(("spike_recovery",
                                sse_spike * (1.0 + 2.0 / m), k_spike, m_spike))
 
@@ -394,36 +500,31 @@ def classify(t, v):
                 kk -= 1
             return kk
         if label == "sustained_rise":
-            # Onset = where the smoothed baseline first departs for
-            # good: the last point where the rolling-median path is
-            # still below a small fraction of the total climb.
-            pre_level = median(ls[:k]) if k >= 1 else ls[0]
-            tail = path[-max(3, m // 10):]
-            delta = median(tail) - pre_level
-            if delta > 0:
-                diffs = [abs(ls[i + 1] - ls[i]) for i in range(m - 1)]
-                sig = 1.4826 * median(diffs) / math.sqrt(2.0) if diffs \
-                    else 0.0
-                thr = pre_level + max(0.12 * delta, 0.6 * sig)
-                j = m - 1
-                while j > 0 and path[j] >= thr:
-                    j -= 1
-                if 1 <= j + 1 < m:
-                    return j + 1
-            return k
+            # Onset from the best-fitting power hinge (linear /
+            # accelerating / decelerating shapes): the smoothed-path
+            # departure crossing used before lagged the true onset by
+            # weeks on slow rises.
+            return rise_onset_index(ts, ls, k)
         return k
 
     def confirmation(cand):
         kk = refine_onset(cand)
-        oi = keep[kk]
-        pre_n = oi
-        post_n = na - oi
-        pre_span = at[oi - 1] - at[0] if pre_n >= 1 else 0.0
-        post_span = at[-1] - at[oi] if post_n >= 1 else 0.0
-        ok = (pre_n >= CONFIRM_PRE_N and pre_span >= CONFIRM_PRE_SPAN
-              and post_n >= CONFIRM_POST_N
-              and post_span >= CONFIRM_POST_SPAN)
-        return ok, kk
+        trials = [kk]
+        if cand[0] == "sustained_rise":
+            for o in getattr(rise_onset_index, "options", []):
+                if o not in trials:
+                    trials.append(o)
+        for k_try in trials:
+            oi = keep[k_try]
+            pre_n = oi
+            post_n = na - oi
+            pre_span = at[oi - 1] - at[0] if pre_n >= 1 else 0.0
+            post_span = at[-1] - at[oi] if post_n >= 1 else 0.0
+            if (pre_n >= CONFIRM_PRE_N and pre_span >= CONFIRM_PRE_SPAN
+                    and post_n >= CONFIRM_POST_N
+                    and post_span >= CONFIRM_POST_SPAN):
+                return True, kk
+        return False, kk
 
     scored = []
     for cand in candidates:
@@ -434,6 +535,43 @@ def classify(t, v):
     pool.sort(key=lambda s: s[0][1])
     (label, _sse, k, mend), _ok, kk = pool[0]
     k = kk
+
+    # Restart-transient defence: an elevation that starts immediately
+    # after a long inactive gap (or at the very start) at its peak and
+    # decays monotonically back to baseline is a temporary effect, not
+    # a spike, however well the spike shape fits it.
+    if label == "spike_recovery" and mend is not None and mend - k >= 3:
+        seg = ls[k:mend]
+        pre_lvl = median(ls[:k]) if k >= 1 else ls[0]
+        peak_lvl = median(seg)
+        elev = peak_lvl - pre_lvl
+        oi = keep[k]
+        if oi >= 1:
+            gaps = [at[j + 1] - at[j] for j in range(na - 1)]
+            med_gap = median(gaps) if gaps else 0.0
+            gap_before = at[oi] - at[oi - 1]
+            after_gap = gap_before >= max(2.0, 3.0 * med_gap)
+        else:
+            after_gap = True
+        # A transient starts AT its peak (it only decays from the
+        # restart); a genuine spike rises first, so its first reading
+        # sits near the pre level. Decay is judged on a window that
+        # extends past the fitted segment, which often covers only
+        # the top of the decay.
+        starts_at_peak = (ls[k] - pre_lvl) >= 0.75 * (max(seg) - pre_lvl) \
+            if elev > 0 else False
+        # The segment itself must slope down: a flat-topped elevation
+        # after a chance gap is a spike, not a decaying transient.
+        half = max(1, len(seg) // 2)
+        seg_decays = median(seg[:half]) - median(seg[-half:]) \
+            >= 0.20 * elev
+        w_end = min(m, mend + (mend - k))
+        win = ls[k:w_end]
+        third = max(1, len(win) // 3)
+        decays = seg_decays and median(win[-third:]) <= pre_lvl \
+            + 0.55 * elev
+        if after_gap and starts_at_peak and decays and elev > 0:
+            return "no_change", None
 
     onset_idx_active = keep[k]
     onset_time = 0.5 * (at[onset_idx_active - 1] + at[onset_idx_active]) \
