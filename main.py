@@ -80,7 +80,7 @@ def split_floor(t, lv):
         return set()
     order = sorted(range(n), key=lambda i: lv[i])
     svals = [lv[i] for i in order]
-    max_pos = int(0.55 * n)
+    max_pos = int(0.85 * n)
     best_gap, best_pos = 0.0, -1
     for p in range(2, max_pos + 1):
         g = svals[p] - svals[p - 1]
