@@ -493,7 +493,7 @@ def classify(t, v):
         peak = median(ls[k_spike:m_spike])
         rec = median(ls[m_spike:])
         elev = peak - pre
-        if elev >= EFFECT_MIN and (rec - pre) <= 0.55 * elev:
+        if elev >= EFFECT_MIN and (rec - pre) <= 0.70 * elev:
             candidates.append(("spike_recovery",
                                sse_spike * (1.0 + 2.0 / m), k_spike, m_spike))
 
